@@ -354,40 +354,25 @@ type Balancer interface {
 }
 \end{lstlisting}
 
-\textbf{Round-Robin with Atomic Indexing:} For homogeneous clusters, Round-Robin provides mathematically uniform request distribution without lock contention using 64-bit atomic pointer arithmetic:
-\begin{equation}
-i = (\text{atomic.AddUint64}(\&rr.current, 1) - 1) \pmod n
-\end{equation}
+\textbf{Round-Robin with Atomic Indexing:} For homogeneous server clusters, Round-Robin provides uniform request distribution by cyclically advancing through healthy backends using lock-free 64-bit atomic counter increments, ensuring thread-safe, uncontentious routing across all worker goroutines.
 
-\textbf{Least Connections with Rotating Offset:} Under heterogeneous request costs, Least Connections inspects active connection counts. An atomic offset tiebreaker guarantees uniform distribution across idle instances:
-\begin{equation}
-\text{start\_index} = \text{atomic.AddUint64}(\&lc.offset, 1) \pmod n
-\end{equation}
+\textbf{Least Connections with Rotating Offset:} Under workloads with variable request processing durations, Least Connections dynamically routes incoming traffic to the backend currently handling the fewest active connections. When multiple nodes report an identical minimum connection load, a rotating atomic offset is used to break ties, preventing convoy effects and distributing traffic evenly across idle instances.
 
-\textbf{Deterministic IP Hash with TCP Port Sanitation:} Standardizes loopback formats, strips ephemeral client TCP ports, and computes deterministic routing:
-\begin{equation}
-h = \text{fnv32a}(\text{cleanIP}) \pmod n
-\end{equation}
+\textbf{Deterministic IP Hash with TCP Port Sanitation:} For stateful or cache-sensitive workloads, Deterministic IP Hash maps client requests to specific backends based on the client's network IP address. The proxy standardizes the IP by stripping ephemeral client port numbers and normalizing loopback representations, then computes a consistent hash to bind clients to the same backend while gracefully redistributing traffic if a node fails.
 
-\textbf{Smooth Weighted Round-Robin (SWRR - NGINX Algorithm):} When nodes possess heterogeneous compute capacities, NexusLB implements NGINX's smooth weighted round-robin algorithm~\cite{nginx_swrr}:
-\begin{align}
-CW_i &\leftarrow CW_i + EW_i \\
-b^* &= \arg\max_{i} (CW_i) \\
-CW_{b^*} &\leftarrow CW_{b^*} - \sum_{j=1}^{n} EW_j
-\end{align}
-Effective weights $EW_i$ decay dynamically upon failures and smoothly ramp back upon verified health recovery.
+\textbf{Smooth Weighted Round-Robin (SWRR - NGINX Algorithm):} When backend nodes possess heterogeneous compute or memory capacities, NexusLB implements NGINX's smooth weighted round-robin algorithm~\cite{nginx_swrr}. Rather than dispatching requests in large consecutive batches to higher-weighted servers, the algorithm dynamically accumulates and adjusts runtime weights on every dispatch cycle, selecting the node with the highest current weight and interleaving traffic smoothly across all healthy backends. Effective weights scale down dynamically upon observed faults and gradually recover as nodes return to health.
 
 \subsection{Smart Auto Adaptive Meta-Balancing}
 
 The \textbf{Smart Auto} (\texttt{adaptive}) meta-balancer continuously inspects telemetry signals across a 4-tier decision cascade:
 \begin{enumerate}
-  \item \textbf{Tier 1 (Queue Imbalance):} $\Delta = \max(Conns) - \min(Conns) > 15 \implies$ \textbf{Least Connections}.
-  \item \textbf{Tier 2 (Capacity Skew):} $W_{\max}/W_{\min} \ge 1.5 \implies$ \textbf{Smooth Weighted RR}.
-  \item \textbf{Tier 3 (Session Stickiness):} Session cookies or auth headers $\implies$ \textbf{IP Hash}.
-  \item \textbf{Tier 4 (Homogeneous Baseline):} Default fallback $\implies$ \textbf{Round-Robin}.
+  \item \textbf{Tier 1 (Queue Imbalance):} Significant disparity in active connection queues triggers \textbf{Least Connections} to relieve overloaded instances.
+  \item \textbf{Tier 2 (Capacity Skew):} Substantial variance in assigned backend weights or capacities triggers \textbf{Smooth Weighted Round-Robin}.
+  \item \textbf{Tier 3 (Session Stickiness):} Session cookies or authentication headers route requests to \textbf{Deterministic IP Hash}.
+  \item \textbf{Tier 4 (Homogeneous Baseline):} Balanced or unpolarized cluster conditions default to baseline \textbf{Round-Robin}.
 \end{enumerate}
 
-To prevent rapid oscillation (flapping), an asymmetric hysteresis gate enforces $T_{dwell} \ge 4.0\,\text{s}$ on downward transitions, while emergency escalations ($\Delta > 25$) bypass the cooldown immediately. Every decision emits an \texttt{AdaptiveSnapshot} to the observability console for operator explainability.
+To prevent rapid oscillation (flapping) between routing algorithms under fluctuating workloads, an asymmetric hysteresis gate enforces a mandatory cooldown dwell period on downward transitions, while severe traffic surges trigger an immediate emergency escalation bypass. Every decision emits an \texttt{AdaptiveSnapshot} to the observability console for operator explainability.
 
 Figure~\ref{fig:adaptive_tree} illustrates the priority cascade and hysteresis state machine.
 
@@ -439,8 +424,8 @@ Figure~\ref{fig:adaptive_tree} illustrates the priority cascade and hysteresis s
 ]
 
 % Decision Nodes (Vertical Spine)
-\node[evalnode] (d1) at (0, 0) {Tier 1:\\$\Delta(\text{Conns}) > 15$?};
-\node[evalnode] (d2) at (0, -2.4) {Tier 2:\\$W_{\max}/W_{\min} \ge 1.5$?};
+\node[evalnode] (d1) at (0, 0) {Tier 1:\\Queue Skew?};
+\node[evalnode] (d2) at (0, -2.4) {Tier 2:\\Capacity Skew?};
 \node[evalnode] (d3) at (0, -4.8) {Tier 3:\\Sticky Headers?};
 \node[algonode] (rr) at (0, -7.0) {Tier 4: Round-Robin\\(Homogeneous Baseline)};
 
@@ -450,7 +435,7 @@ Figure~\ref{fig:adaptive_tree} illustrates the priority cascade and hysteresis s
 \node[algonode] (iph) at (5.2, -4.8) {IP Hash\\(Session Stickiness)};
 
 % Cooldown Gate (Left)
-\node[cooldownnode] (cd) at (-4.8, -2.4) {\textbf{Hysteresis Gate}\\[1pt]\tiny Cooldown Timer $T_{dwell} \ge 4.0\,\text{s}$\\Emergency Escalation Bypass};
+\node[cooldownnode] (cd) at (-4.8, -2.4) {\textbf{Hysteresis Gate}\\[1pt]\tiny Cooldown Dwell Timer\\Emergency Escalation Bypass};
 
 % Flows
 \draw[arrow] (d1) -- node[above, font=\tiny\bfseries]{Yes} (lc);
@@ -471,11 +456,7 @@ Figure~\ref{fig:adaptive_tree} illustrates the priority cascade and hysteresis s
 
 \subsection{Ingress Edge Shield Rate Limiting}
 
-The inline Edge Shield rate limiter enforces per-IP token bucket policing:
-\begin{equation}
-\text{tokens} = \min\Big(B, \;\; \text{tokens} + (t_{now} - t_{last}) \times R\Big)
-\end{equation}
-Exhausted quotas return $HTTP~429~Too~Many~Requests$ with $Retry-After$ headers~\cite{rfc6585}. Buckets reside in a concurrent \texttt{sync.Map}, with an asynchronous background sweeper purging buckets inactive for $\ge 60\,\text{s}$ to safeguard host memory.
+The inline Edge Shield rate limiter enforces per-IP token bucket policing at the gateway ingress. Each unique client IP is tracked through an in-memory token bucket that continuously replenishes tokens over time up to a configured burst capacity. Incoming requests consume available tokens; when a client's bucket is exhausted, subsequent requests are immediately throttled and returned a standardized \texttt{429 Too Many Requests} status with a \texttt{Retry-After} header~\cite{rfc6585}. Buckets reside in a concurrent map, with an asynchronous background sweeper periodically evicting inactive client records to safeguard host memory.
 
 \subsection{Three-State Outlier Detection Circuit Breaking}
 
@@ -510,11 +491,7 @@ Inspects headers (\texttt{X-Canary: true}), cookies (\texttt{nexus\_canary=true}
 
 \subsection{Autonomous Chaos and Traffic Simulation Engine}
 
-NexusLB embeds an autonomous chaos and traffic simulation studio running 64 worker goroutines with Poisson arrival jitter:
-\begin{equation}
-\Delta t = -\frac{1}{\lambda} \ln(U), \quad U \sim \text{Uniform}(0, 1)
-\end{equation}
-The studio supports 6 attack and stress wave vectors: \texttt{single\_ip\_dos}, \texttt{botnet\_ddos}, \texttt{node\_outage\_failover}, \texttt{latency\_spike}, \texttt{canary\_weighted\_rollout}, and \texttt{burst\_spikes}. Pristine cluster state is captured in \texttt{chaosBackup} and reverted atomically upon wave completion via \texttt{restoreChaos()} (Figure~\ref{fig:sim_fsm}).
+NexusLB embeds an autonomous chaos and traffic simulation studio running 64 worker goroutines configured with randomized Poisson arrival intervals to model realistic organic traffic flows and sudden traffic surges. The studio supports 6 attack and stress wave vectors: \texttt{single\_ip\_dos}, \texttt{botnet\_ddos}, \texttt{node\_outage\_failover}, \texttt{latency\_spike}, \texttt{canary\_weighted\_rollout}, and \texttt{burst\_spikes}. Pristine cluster state is captured in \texttt{chaosBackup} prior to test execution and reverted atomically upon wave completion via \texttt{restoreChaos()} (Figure~\ref{fig:sim_fsm}).
 
 \begin{figure}[H]
 \centering
